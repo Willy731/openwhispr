@@ -842,6 +842,33 @@ class ClipboardManager {
     }
   }
 
+  // Some distro builds of xdotool crash outright instead of failing cleanly
+  // (e.g. Fedora's aborts with heap corruption on window queries under
+  // XWayland), and every spawn then leaves a coredump behind. Once it dies by
+  // signal, stop spawning it for the rest of the session — callers treat the
+  // null the same as "xdotool unavailable" and use their existing fallbacks.
+  // Other helpers (selectionManager) share this breaker via xdotoolUsable()
+  // and markXdotoolBroken().
+  xdotoolUsable() {
+    return !this._xdotoolBroken;
+  }
+
+  markXdotoolBroken(signal) {
+    if (this._xdotoolBroken) return;
+    this._xdotoolBroken = true;
+    this.safeLog(`⚠️ xdotool died with ${signal}; disabling it for this session`);
+  }
+
+  _runXdotool(args, opts = {}) {
+    if (this._xdotoolBroken) return null;
+    const result = spawnSync("xdotool", args, opts);
+    if (result.signal) {
+      this.markXdotoolBroken(result.signal);
+      return null;
+    }
+    return result;
+  }
+
   async pasteText(text, options = {}) {
     return this._runClipboardOperation(
       () => this._pasteText(text, options),
@@ -1467,8 +1494,8 @@ class ClipboardManager {
     const preDetectTargetWindow = () => {
       if (!xdotoolExists || (isWayland && !xwaylandAvailable)) return null;
       try {
-        const result = spawnSync("xdotool", ["getactivewindow"]);
-        return result.status === 0 ? result.stdout.toString().trim() || null : null;
+        const result = this._runXdotool(["getactivewindow"]);
+        return result && result.status === 0 ? result.stdout.toString().trim() || null : null;
       } catch {
         return null;
       }
@@ -1480,8 +1507,10 @@ class ClipboardManager {
         const args = windowId
           ? ["getwindowclassname", windowId]
           : ["getactivewindow", "getwindowclassname"];
-        const result = spawnSync("xdotool", args);
-        return result.status === 0 ? result.stdout.toString().toLowerCase().trim() || null : null;
+        const result = this._runXdotool(args);
+        return result && result.status === 0
+          ? result.stdout.toString().toLowerCase().trim() || null
+          : null;
       } catch {
         return null;
       }
@@ -1494,8 +1523,8 @@ class ClipboardManager {
       if (!xdotoolExists || (isWayland && !xwaylandAvailable)) return null;
       try {
         const args = windowId ? ["getwindowpid", windowId] : ["getactivewindow", "getwindowpid"];
-        const result = spawnSync("xdotool", args, { timeout: 1000 });
-        if (result.status !== 0) return null;
+        const result = this._runXdotool(args, { timeout: 1000 });
+        if (!result || result.status !== 0) return null;
         const pid = parseInt(result.stdout.toString().trim(), 10);
         return Number.isFinite(pid) && pid > 0 ? pid : null;
       } catch {
@@ -1859,7 +1888,8 @@ class ClipboardManager {
         : "ctrl+v";
 
     const canUseYdotool = ydotoolDaemonRunning;
-    const canUseXdotool = isWayland ? xwaylandAvailable && xdotoolExists : xdotoolExists;
+    const canUseXdotool =
+      !this._xdotoolBroken && (isWayland ? xwaylandAvailable && xdotoolExists : xdotoolExists);
 
     // windowactivate ensures the target window (not ours) receives the keystroke
     const xdotoolArgs = targetWindowId
@@ -2011,7 +2041,7 @@ class ClipboardManager {
     debugLogger.error("All paste tools failed", { failedAttempts }, "clipboard");
 
     // xdotool type fallback for terminals where Ctrl+Shift+V simulation fails
-    if (isTerminalTarget && xdotoolExists && !isWayland) {
+    if (isTerminalTarget && xdotoolExists && !isWayland && !this._xdotoolBroken) {
       debugLogger.debug(
         "Trying xdotool type fallback for terminal",
         {

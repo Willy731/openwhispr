@@ -52,6 +52,7 @@ function runFile(command, args, options = {}) {
           success: !error,
           stdout: stdout?.toString?.() || "",
           stderr: stderr?.toString?.() || error?.message || "",
+          signal: error?.signal || null,
         });
       }
     );
@@ -472,8 +473,7 @@ class SelectionManager {
         const chord = this.clipboardManager.isLinuxTerminalWindowClass(target.windowClass)
           ? "ctrl+shift+c"
           : "ctrl+c";
-        const result = await runFile(
-          "xdotool",
+        const result = await this._runXdotoolFile(
           ["windowactivate", "--sync", target.id, "key", chord],
           { timeout: COPY_TIMEOUT_MS }
         );
@@ -558,6 +558,20 @@ class SelectionManager {
     }
   }
 
+  // Runs xdotool through the shared circuit breaker on clipboardManager: skip
+  // it once a previous run died by signal (crashing distro builds leave a
+  // coredump per spawn), and report new signal deaths so every caller stops.
+  async _runXdotoolFile(args, options) {
+    if (this.clipboardManager.xdotoolUsable?.() === false) {
+      return { success: false, stdout: "", stderr: "xdotool disabled", signal: null };
+    }
+    const result = await runFile("xdotool", args, options);
+    if (result.signal) {
+      this.clipboardManager.markXdotoolBroken?.(result.signal);
+    }
+    return result;
+  }
+
   async _getLinuxTarget() {
     // On native Wayland, xdotool can report a stale XWayland window. Prefer
     // AT-SPI when available so the target and selected text come from the
@@ -568,10 +582,12 @@ class SelectionManager {
     }
 
     if (this.clipboardManager.commandExists("xdotool") && process.env.DISPLAY) {
-      const result = await runFile("xdotool", ["getactivewindow"], { timeout: 500 });
+      const result = await this._runXdotoolFile(["getactivewindow"], { timeout: 500 });
       const id = result.stdout.trim();
       if (result.success && id) {
-        const classResult = await runFile("xdotool", ["getwindowclassname", id], { timeout: 500 });
+        const classResult = await this._runXdotoolFile(["getwindowclassname", id], {
+          timeout: 500,
+        });
         return {
           kind: "x11-window",
           id,
