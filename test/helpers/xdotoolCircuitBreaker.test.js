@@ -93,15 +93,19 @@ test("healthy xdotool results pass through and keep xdotool enabled", () => {
 
 const selectionManagerPath = require.resolve("../../src/helpers/selectionManager");
 
-function loadSelectionManager({ execFile } = {}) {
+function loadSelectionManager({ execFile, spawn } = {}) {
   delete require.cache[selectionManagerPath];
 
   Module._load = function loadWithMocks(request, parent, isMain) {
     if (request === "electron") {
       return { clipboard: { readText: () => "", writeText: () => {} } };
     }
-    if (request === "child_process" && execFile) {
-      return { ...childProcess, execFile };
+    if (request === "child_process" && (execFile || spawn)) {
+      return {
+        ...childProcess,
+        ...(execFile ? { execFile } : {}),
+        ...(spawn ? { spawn } : {}),
+      };
     }
     return originalLoad.call(this, request, parent, isMain);
   };
@@ -169,6 +173,47 @@ test("selectionManager reports xdotool signal deaths and stops probing", async (
     if (previousDisplay === undefined) delete process.env.DISPLAY;
     else process.env.DISPLAY = previousDisplay;
   }
+});
+
+test("Wayland target capture pays the AT-SPI scan at most once", async () => {
+  const spawns = [];
+  const { EventEmitter } = require("node:events");
+  const SelectionManager = loadSelectionManager({
+    execFile(command, args, opts, callback) {
+      return process.nextTick(() => callback(new Error(`unexpected execFile: ${command}`), "", ""));
+    },
+    spawn(command, args) {
+      spawns.push({ command, args });
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = () => {};
+      process.nextTick(() => child.emit("close", 1));
+      return child;
+    },
+  });
+
+  const clipboardManager = {
+    commandExists: () => false,
+    _isWayland: () => true,
+    resolveLinuxFastPasteBinary: () => "/fake/linux-fast-paste",
+    xdotoolUsable: () => true,
+    markXdotoolBroken: () => {},
+  };
+
+  const manager = new SelectionManager({
+    clipboardManager,
+    textEditMonitor: {},
+    platform: "linux",
+  });
+
+  await manager._getLinuxTarget();
+  const atspiScans = spawns.filter((s) => s.args?.includes("--atspi-target"));
+  assert.equal(
+    atspiScans.length,
+    1,
+    "a failed AT-SPI scan must not be retried in the same capture"
+  );
 });
 
 test("ordinary non-zero exits do not trip the breaker", () => {

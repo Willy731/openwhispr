@@ -576,7 +576,8 @@ class SelectionManager {
     // On native Wayland, xdotool can report a stale XWayland window. Prefer
     // AT-SPI when available so the target and selected text come from the
     // compositor's actual focused accessibility object.
-    if (this.clipboardManager._isWayland?.()) {
+    const atspiTriedFirst = Boolean(this.clipboardManager._isWayland?.());
+    if (atspiTriedFirst) {
       const atspiTarget = await this._getLinuxAtspiTarget();
       if (atspiTarget) return atspiTarget;
     }
@@ -624,7 +625,10 @@ class SelectionManager {
       }
     }
 
-    return this._getLinuxAtspiTarget();
+    // On Wayland the AT-SPI scan already ran (and found nothing) above; a
+    // degraded AT-SPI bus makes each scan cost its full timeout, so never pay
+    // it twice in one capture.
+    return atspiTriedFirst ? null : this._getLinuxAtspiTarget();
   }
 
   async _getLinuxAtspiTarget() {
