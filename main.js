@@ -2,6 +2,7 @@
 // late — the flag has to come from a relaunch.
 const { XWAYLAND_FLAG, shouldForceXWayland } = require("./src/helpers/xwayland");
 const { createHotkeyRepeatGate } = require("./src/helpers/hotkeyRepeatGate");
+const { isQuitRequest } = require("./src/helpers/quitRequest");
 
 if (shouldForceXWayland(process.argv)) {
   const { spawn } = require("child_process");
@@ -238,6 +239,9 @@ if (!protocolRegistered) {
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 
 if (!gotSingleInstanceLock) {
+  app.exit(0);
+} else if (isQuitRequest(process.argv)) {
+  // --quit with no instance running: there is nothing to quit, so don't start one.
   app.exit(0);
 }
 
@@ -1825,6 +1829,11 @@ ipcMain.on("limit-reached", (_event, data) => {
 // App event handlers
 if (gotSingleInstanceLock) {
   app.on("second-instance", async (_event, commandLine) => {
+    if (isQuitRequest(commandLine)) {
+      debugLogger?.info("Quitting app via --quit from a second instance");
+      app.quit();
+      return;
+    }
     await app.whenReady();
     if (!windowManager) {
       return;
